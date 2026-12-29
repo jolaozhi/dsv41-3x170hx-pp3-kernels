@@ -1,0 +1,620 @@
+--- a/csrc/exl3/lab_once/exl3_i8_lab.cu
++++ b/csrc/exl3/lab_once/exl3_i8_lab.cu
+@@ -200,7 +200,7 @@
+ // kGrouped (act_int8_dec_grouped): x is [T, G, K] and output row r = g T + t (group-major) reads x[t, g, :], so the
+ // grouped projection needs no transposed copy; the per-row arithmetic is unchanged.
+ template <int kT, int kNB, bool kGrouped = false>
+-__global__ void __launch_bounds__(kT) act_reg_kernel(
++__global__ void __launch_bounds__(kT, (kT == 1024 && kNB >= 4) ? 1 : 2) act_reg_kernel(
+     const __nv_bfloat16* __restrict__ x, const half* __restrict__ suh, int64_t logical_in,
+     int64_t padded_in, int8_t* __restrict__ xq, float* __restrict__ sx, int64_t tokens = 0,
+     int64_t groups = 0) {
+@@ -251,6 +251,60 @@
+   if (threadIdx.x == 0) sx[r] = m > 0.0f ? m / 127.0f : 1.0f;
+ }
+ 
++template <int kT, int kNB>
++__global__ void __launch_bounds__(kT, (kT == 1024 && kNB >= 4) ? 1 : 2) act_reg_grouped_multi_kernel(
++    const __nv_bfloat16* __restrict__ x, const int64_t* __restrict__ suhp, int64_t logical_in,
++    int64_t padded_in, int8_t* __restrict__ xq, float* __restrict__ sx, int64_t tokens,
++    int64_t groups) {
++  __shared__ float wmax[kT / 32];
++  const int lane = threadIdx.x & 31;
++  const int warp = threadIdx.x >> 5;
++  const int64_t r = blockIdx.x;
++  const int64_t grp = r / tokens;
++  const int64_t tok = r % tokens;
++  const half* suh = reinterpret_cast<const half*>(suhp[grp]);
++  const int64_t blocks = padded_in / 128;
++  float v[kNB][4];
++  float m = 0.0f;
++#pragma unroll
++  for (int nb = 0; nb < kNB; ++nb) {
++    const int64_t b = warp + int64_t(nb) * (kT / 32);
++    if (b < blocks) {
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        const int64_t col = b * 128 + lane + 32 * i;
++        const int64_t src = (tok * groups + grp) * logical_in + col;
++        v[nb][i] = col < logical_in ? __fmul_rn(__bfloat162float(x[src]), __half2float(suh[col]))
++                                    : 0.0f;
++      }
++      hadamard128_warp(v[nb], lane);
++#pragma unroll
++      for (int i = 0; i < 4; ++i) m = fmaxf(m, fabsf(v[nb][i]));
++    }
++  }
++#pragma unroll
++  for (int d = 16; d > 0; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, d));
++  if (lane == 0) wmax[warp] = m;
++  __syncthreads();
++  m = 0.0f;
++#pragma unroll
++  for (int w = 0; w < kT / 32; ++w) m = fmaxf(m, wmax[w]);
++  const float inv = m > 0.0f ? 127.0f / m : 0.0f;
++#pragma unroll
++  for (int nb = 0; nb < kNB; ++nb) {
++    const int64_t b = warp + int64_t(nb) * (kT / 32);
++    if (b < blocks) {
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        int q = __float2int_rn(__fmul_rn(v[nb][i], inv));
++        q = min(max(q, -127), 127);
++        xq[r * padded_in + b * 128 + lane + 32 * i] = static_cast<int8_t>(q);
++      }
++    }
++  }
++  if (threadIdx.x == 0) sx[r] = m > 0.0f ? m / 127.0f : 1.0f;
++}
++
+ inline bool act_reg_enabled() {
+   static const bool on = [] {
+     const char* v = std::getenv("VLLM_EXL3_ACT_REG");
+@@ -416,6 +470,144 @@
+                                  out + int64_t(grp) * n, int64_t(gridDim.y) * n, m, k, blockIdx.x * 16);
+ }
+ 
++// High-M chunked kernels (m > 16): grid (ceil(m / 16), n / 16[, G]).
++// Putting row chunk in blockIdx.x schedules all chunks of the same 16 weight rows concurrently
++// so they share w8 cache lines in L2. Reuses w8_decode_tile<2, kW, kU> verbatim (exact bit match).
++template <int kW, int kU>
++__global__ void __launch_bounds__(32 * kW)
++    w8_decode_chunk_kernel(const int8_t* __restrict__ xq, const int8_t* __restrict__ w8,
++                           const float* __restrict__ sx, const float* __restrict__ sw,
++                           __nv_bfloat16* __restrict__ out, int m, int n, int k) {
++  const int t0 = blockIdx.x * 16;
++  const int row0 = blockIdx.y * 16;
++  const int mt = min(16, m - t0);
++  w8_decode_tile<2, kW, kU>(xq + int64_t(t0) * k, w8, sx + t0, sw,
++                            out + int64_t(t0) * n, int64_t(n), mt, k, row0);
++}
++
++template <int kW, int kU>
++__global__ void __launch_bounds__(32 * kW)
++    w8_decode_grouped_chunk_kernel(const int8_t* __restrict__ xq, const int64_t* __restrict__ w8p,
++                                   const int64_t* __restrict__ swp, const float* __restrict__ sx,
++                                   __nv_bfloat16* __restrict__ out, int m, int n, int k) {
++  const int t0 = blockIdx.x * 16;
++  const int row0 = blockIdx.y * 16;
++  const int grp = blockIdx.z;
++  const int mt = min(16, m - t0);
++  const int64_t out_ld = int64_t(gridDim.z) * n;
++  w8_decode_tile<2, kW, kU>(xq + (int64_t(grp) * m + t0) * k,
++                            reinterpret_cast<const int8_t*>(w8p[grp]),
++                            sx + int64_t(grp) * m + t0,
++                            reinterpret_cast<const float*>(swp[grp]),
++                            out + int64_t(t0) * out_ld + int64_t(grp) * n,
++                            out_ld, mt, k, row0);
++}
++
++// Weight-stationary high-M tile (m <= 8 * kTiles): streams each 16-row weight strip ONCE from DRAM/L2
++// and accumulates all kTiles x 8 rows in registers. Reduces one tile at a time in 2 KB shared memory
++// (at kW=4) to keep occupancy high and spills at zero. Arithmetic is identical to w8_decode_tile
++// (exact s32 dot product + exact s32 warp sum + fp32 sx * (sw * float(sum)) -> bf16 rn).
++template <int kTiles, int kW = 4, int kU = 1>
++__device__ __forceinline__ void w8_decode_tile_ws(const int8_t* __restrict__ xq, const int8_t* __restrict__ w8,
++                                                  const float* __restrict__ sx, const float* __restrict__ sw,
++                                                  __nv_bfloat16* __restrict__ out, int64_t out_ld, int m,
++                                                  int k, int row0) {
++  const int lane = threadIdx.x & 31;
++  const int warp = threadIdx.x >> 5;
++  const int g = lane >> 2;
++  const int t = lane & 3;
++  const int chunks = k >> 7;
++  const int64_t x_stride_u4 = int64_t(k >> 4);
++  const uint4* wa = reinterpret_cast<const uint4*>(w8 + int64_t(row0 + g) * k) + t;
++  const uint4* wb = reinterpret_cast<const uint4*>(w8 + int64_t(row0 + g + 8) * k) + t;
++  const uint4* xb = reinterpret_cast<const uint4*>(xq) + t;
++  int acc[kTiles][4];
++#pragma unroll
++  for (int i = 0; i < kTiles; ++i)
++#pragma unroll
++    for (int j = 0; j < 4; ++j) acc[i][j] = 0;
++  for (int c0 = warp; c0 < chunks; c0 += kW * kU) {
++    uint4 ra[kU][2], rb[kU][2];
++#pragma unroll
++    for (int u = 0; u < kU; ++u) {
++      const int c = c0 + u * kW;
++      if (c < chunks) {
++        ra[u][0] = ldg_stream(wa + 8 * c); ra[u][1] = ldg_stream(wa + 8 * c + 4);
++        rb[u][0] = ldg_stream(wb + 8 * c); rb[u][1] = ldg_stream(wb + 8 * c + 4);
++      }
++    }
++#pragma unroll
++    for (int u = 0; u < kU; ++u) {
++      const int c = c0 + u * kW;
++      if (c < chunks) {
++        const uint32_t A[8] = {ra[u][0].x, ra[u][0].y, ra[u][0].z, ra[u][0].w,
++                               ra[u][1].x, ra[u][1].y, ra[u][1].z, ra[u][1].w};
++        const uint32_t B[8] = {rb[u][0].x, rb[u][0].y, rb[u][0].z, rb[u][0].w,
++                               rb[u][1].x, rb[u][1].y, rb[u][1].z, rb[u][1].w};
++#pragma unroll
++        for (int i = 0; i < kTiles; ++i) {
++          uint32_t X[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
++          const int tok = 8 * i + g;
++          if (tok < m) {
++            const uint4* xp = xb + int64_t(tok) * x_stride_u4 + 8 * c;
++            const uint4 x0 = __ldg(xp), x1 = __ldg(xp + 4);
++            X[0] = x0.x; X[1] = x0.y; X[2] = x0.z; X[3] = x0.w;
++            X[4] = x1.x; X[5] = x1.y; X[6] = x1.z; X[7] = x1.w;
++          }
++#pragma unroll
++          for (int s = 0; s < 4; ++s)
++            mma_s8s8(make_uint4(A[2 * s], B[2 * s], A[2 * s + 1], B[2 * s + 1]), X[2 * s],
++                     X[2 * s + 1], acc[i]);
++        }
++      }
++    }
++  }
++  __shared__ int red[kW][4][32];
++#pragma unroll
++  for (int i = 0; i < kTiles; ++i) {
++#pragma unroll
++    for (int j = 0; j < 4; ++j) red[warp][j][lane] = acc[i][j];
++    __syncthreads();
++    if (warp == 0) {
++#pragma unroll
++      for (int j = 0; j < 4; ++j) {
++        int sum = 0;
++#pragma unroll
++        for (int w = 0; w < kW; ++w) sum += red[w][j][lane];
++        const int tok = 8 * i + 2 * t + (j & 1);
++        const int row = row0 + g + (j >> 1) * 8;
++        if (tok < m) {
++          const float v = __fmul_rn(sx[tok], __fmul_rn(sw[row], static_cast<float>(sum)));
++          out[int64_t(tok) * out_ld + row] = __float2bfloat16_rn(v);
++        }
++      }
++    }
++    if (i + 1 < kTiles) __syncthreads();
++  }
++}
++
++template <int kTiles, int kW, int kU>
++__global__ void __launch_bounds__(32 * kW)
++    w8_decode_ws_kernel(const int8_t* __restrict__ xq, const int8_t* __restrict__ w8,
++                        const float* __restrict__ sx, const float* __restrict__ sw,
++                        __nv_bfloat16* __restrict__ out, int m, int n, int k) {
++  w8_decode_tile_ws<kTiles, kW, kU>(xq, w8, sx, sw, out, int64_t(n), m, k, blockIdx.x * 16);
++}
++
++template <int kTiles, int kW, int kU>
++__global__ void __launch_bounds__(32 * kW)
++    w8_decode_grouped_ws_kernel(const int8_t* __restrict__ xq, const int64_t* __restrict__ w8p,
++                                const int64_t* __restrict__ swp, const float* __restrict__ sx,
++                                __nv_bfloat16* __restrict__ out, int m, int n, int k) {
++  const int grp = blockIdx.y;
++  w8_decode_tile_ws<kTiles, kW, kU>(xq + int64_t(grp) * m * k,
++                                    reinterpret_cast<const int8_t*>(w8p[grp]),
++                                    sx + int64_t(grp) * m,
++                                    reinterpret_cast<const float*>(swp[grp]),
++                                    out + int64_t(grp) * n, int64_t(gridDim.y) * n,
++                                    m, k, blockIdx.x * 16);
++}
++
+ // VLLM_EXL3_W8_TUNE="[g:]n:k:[tiles:]warps:unroll,...": per-shape (and per row-tile count: 1 for <= 8 rows, 2 for
+ // <= 16) launch configurations for the decode kernels (bitwise).
+ struct W8Cfg { int w, u; };
+@@ -609,6 +801,29 @@
+ 
+ // act_int8_dec of the group-major rows of x [T, G, K] (row g T + t = x[t, g, :]) without the transposed copy:
+ // the bytes act_int8 / act_int8_dec write for x.transpose(0, 1).reshape(G T, K) (per-row quantisation).
++void act_int8_dec_grouped_multi(const at::Tensor& x, const at::Tensor& suhp, at::Tensor& xq, at::Tensor& sx) {
++  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 3 && x.is_contiguous(),
++              "x bf16 [T, G, K] contiguous");
++  const int64_t t = x.size(0), g = x.size(1), k = x.size(2), P = xq.size(1);
++  TORCH_CHECK(suhp.is_cuda() && suhp.scalar_type() == at::kLong && suhp.numel() == g, "suhp int64 [G]");
++  TORCH_CHECK(xq.scalar_type() == at::kChar && xq.is_contiguous() && xq.size(0) == g * t && P % 128 == 0 && P >= k && P / 128 <= 128,
++              "xq int8 [G T, padded_in]");
++  TORCH_CHECK(sx.scalar_type() == at::kFloat && sx.numel() == g * t, "sx float [G T]");
++  if (t * g == 0) return;
++  const c10::cuda::CUDAGuard guard(x.device());
++  auto stream = at::cuda::getCurrentCUDAStream();
++  const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
++  const auto* spp = suhp.data_ptr<int64_t>();
++  auto* qp = reinterpret_cast<int8_t*>(xq.data_ptr());
++  float* sxp = sx.data_ptr<float>();
++  const int64_t nb = P / 128, m = g * t;
++  if (nb <= 16) act_reg_grouped_multi_kernel<512, 1><<<m, 512, 0, stream>>>(xp, spp, k, P, qp, sxp, t, g);
++  else if (nb <= 32) act_reg_grouped_multi_kernel<512, 2><<<m, 512, 0, stream>>>(xp, spp, k, P, qp, sxp, t, g);
++  else if (nb <= 64) act_reg_grouped_multi_kernel<1024, 2><<<m, 1024, 0, stream>>>(xp, spp, k, P, qp, sxp, t, g);
++  else act_reg_grouped_multi_kernel<1024, 4><<<m, 1024, 0, stream>>>(xp, spp, k, P, qp, sxp, t, g);
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
++
+ void act_int8_dec_grouped(const at::Tensor& x, const at::Tensor& suh, at::Tensor& xq, at::Tensor& sx) {
+   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 3 && x.is_contiguous(),
+               "x bf16 [T, G, K] contiguous");
+@@ -673,13 +888,26 @@
+   const int64_t g = w8p.numel(), mg = xq.size(0);
+   TORCH_CHECK(mg % g == 0, "xq rows must be G * M");
+   const int64_t m = mg / g;
+-  TORCH_CHECK(m >= 1 && m <= 16 && n % 16 == 0 && k % 128 == 0, "w8_decode_grouped_mm: 1..16 rows, N % 16, K % 128");
++  TORCH_CHECK(m >= 1 && n % 16 == 0 && k % 128 == 0 && n / 16 <= 65535 && g <= 65535,
++              "w8_decode_grouped_mm: M >= 1, N % 16, K % 128");
+   TORCH_CHECK(sx.scalar_type() == at::kFloat && sx.numel() == mg, "sx float [G * M]");
+   TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.is_contiguous() && out.size(0) == m &&
+                   out.size(1) == g * n, "out bf16 [M, G * N]");
+   const c10::cuda::CUDAGuard guard(xq.device());
+   auto stream = at::cuda::getCurrentCUDAStream();
+   auto* o = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
++  if (m > 16) {
++    const dim3 grid_hm((m + 15) / 16, n / 16, g);
++    const W8Cfg cfg = w8_tuned(true, n, k, 2);
++#define W8GC_LAUNCH(W, U)                                                                                \
++  w8_decode_grouped_chunk_kernel<W, U><<<grid_hm, 32 * W, 0, stream>>>(                                  \
++      xq.data_ptr<int8_t>(), w8p.data_ptr<int64_t>(), swp.data_ptr<int64_t>(), sx.data_ptr<float>(), o,  \
++      int(m), int(n), int(k));
++    W8_CFG_SWITCH(cfg.w, cfg.u, W8GC_LAUNCH)
++#undef W8GC_LAUNCH
++    C10_CUDA_KERNEL_LAUNCH_CHECK();
++    return;
++  }
+   const dim3 grid(n / 16, g);
+   const W8Cfg cfg = w8_tuned(true, n, k, m <= 8 ? 1 : 2);
+   if (cfg.w != kDecWarps || cfg.u != kDecUnroll) {
+@@ -708,6 +936,125 @@
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
+ 
++void w8_decode_mm_highm(at::Tensor& out, const at::Tensor& xq, const at::Tensor& w8,
++                        const at::Tensor& sx, const at::Tensor& sw) {
++  TORCH_CHECK(xq.is_cuda() && xq.scalar_type() == at::kChar && xq.dim() == 2 && xq.is_contiguous(),
++              "xq int8 [M, K]");
++  TORCH_CHECK(w8.scalar_type() == at::kChar && w8.dim() == 2 && w8.is_contiguous(), "w8 int8 [N, K]");
++  const int64_t m = xq.size(0), k = xq.size(1), n = w8.size(0);
++  TORCH_CHECK(w8.size(1) == k && m >= 1 && n % 16 == 0 && k % 128 == 0 && n / 16 <= 65535,
++              "w8_decode_mm_highm: M >= 1, N % 16, K % 128");
++  TORCH_CHECK(sx.scalar_type() == at::kFloat && sx.numel() == m && sw.scalar_type() == at::kFloat &&
++                  sw.numel() == n, "scales");
++  TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.is_contiguous() && out.size(0) == m &&
++                  out.size(1) == n, "out bf16 [M, N]");
++  if (m <= 16) {
++    w8_decode_mm(out, xq, w8, sx, sw);
++    return;
++  }
++  const c10::cuda::CUDAGuard guard(xq.device());
++  auto stream = at::cuda::getCurrentCUDAStream();
++  auto* o = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
++  const dim3 grid_hm((m + 15) / 16, n / 16);
++  const W8Cfg cfg = w8_tuned(false, n, k, 2);
++#define W8C_LAUNCH(W, U)                                                                           \
++  w8_decode_chunk_kernel<W, U><<<grid_hm, 32 * W, 0, stream>>>(                                    \
++      xq.data_ptr<int8_t>(), w8.data_ptr<int8_t>(), sx.data_ptr<float>(), sw.data_ptr<float>(), o, \
++      int(m), int(n), int(k));
++  W8_CFG_SWITCH(cfg.w, cfg.u, W8C_LAUNCH)
++#undef W8C_LAUNCH
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
++
++void w8_decode_mm_ws(at::Tensor& out, const at::Tensor& xq, const at::Tensor& w8,
++                     const at::Tensor& sx, const at::Tensor& sw) {
++  TORCH_CHECK(xq.is_cuda() && xq.scalar_type() == at::kChar && xq.dim() == 2 && xq.is_contiguous(),
++              "xq int8 [M, K]");
++  TORCH_CHECK(w8.scalar_type() == at::kChar && w8.dim() == 2 && w8.is_contiguous(), "w8 int8 [N, K]");
++  const int64_t m = xq.size(0), k = xq.size(1), n = w8.size(0);
++  TORCH_CHECK(w8.size(1) == k && m >= 1 && m <= 72 && n % 16 == 0 && k % 128 == 0,
++              "w8_decode_mm_ws: 1..72 rows, N % 16, K % 128");
++  TORCH_CHECK(sx.scalar_type() == at::kFloat && sx.numel() == m && sw.scalar_type() == at::kFloat &&
++                  sw.numel() == n, "scales");
++  TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.is_contiguous() && out.size(0) == m &&
++                  out.size(1) == n, "out bf16 [M, N]");
++  if (m <= 16) {
++    w8_decode_mm(out, xq, w8, sx, sw);
++    return;
++  }
++  const c10::cuda::CUDAGuard guard(xq.device());
++  auto stream = at::cuda::getCurrentCUDAStream();
++  auto* o = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
++  const W8Cfg cfg = w8_tuned(false, n, k, 2);
++  const int use_u2 = (cfg.u >= 2) ? 1 : 0;
++#define W8WS_LAUNCH(T)                                                                               \
++  if (use_u2)                                                                                        \
++    w8_decode_ws_kernel<T, 4, 2><<<n / 16, 128, 0, stream>>>(                                        \
++        xq.data_ptr<int8_t>(), w8.data_ptr<int8_t>(), sx.data_ptr<float>(), sw.data_ptr<float>(), o, \
++        int(m), int(n), int(k));                                                                     \
++  else                                                                                               \
++    w8_decode_ws_kernel<T, 4, 1><<<n / 16, 128, 0, stream>>>(                                        \
++        xq.data_ptr<int8_t>(), w8.data_ptr<int8_t>(), sx.data_ptr<float>(), sw.data_ptr<float>(), o, \
++        int(m), int(n), int(k));
++  if (m <= 24) { W8WS_LAUNCH(3); }
++  else if (m <= 32) { W8WS_LAUNCH(4); }
++  else if (m <= 48) { W8WS_LAUNCH(6); }
++  else if (m <= 64) { W8WS_LAUNCH(8); }
++  else {
++    w8_decode_ws_kernel<9, 4, 1><<<n / 16, 128, 0, stream>>>(
++        xq.data_ptr<int8_t>(), w8.data_ptr<int8_t>(), sx.data_ptr<float>(), sw.data_ptr<float>(), o,
++        int(m), int(n), int(k));
++  }
++#undef W8WS_LAUNCH
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
++
++void w8_decode_grouped_mm_ws(at::Tensor& out, const at::Tensor& xq, const at::Tensor& w8p,
++                             const at::Tensor& swp, const at::Tensor& sx, int64_t n, int64_t k) {
++  TORCH_CHECK(xq.is_cuda() && xq.scalar_type() == at::kChar && xq.dim() == 2 && xq.is_contiguous() &&
++                  xq.size(1) == k, "xq int8 [G * M, K]");
++  TORCH_CHECK(w8p.scalar_type() == at::kLong && swp.scalar_type() == at::kLong && w8p.is_cuda() &&
++                  swp.is_cuda() && w8p.numel() == swp.numel() && w8p.numel() >= 1, "pointer tables int64 [G]");
++  const int64_t g = w8p.numel(), mg = xq.size(0);
++  TORCH_CHECK(mg % g == 0, "xq rows must be G * M");
++  const int64_t m = mg / g;
++  TORCH_CHECK(m >= 1 && m <= 72 && n % 16 == 0 && k % 128 == 0 && g <= 65535,
++              "w8_decode_grouped_mm_ws: 1..72 rows, N % 16, K % 128");
++  TORCH_CHECK(sx.scalar_type() == at::kFloat && sx.numel() == mg, "sx float [G * M]");
++  TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.is_contiguous() && out.size(0) == m &&
++                  out.size(1) == g * n, "out bf16 [M, G * N]");
++  if (m <= 16) {
++    w8_decode_grouped_mm(out, xq, w8p, swp, sx, n, k);
++    return;
++  }
++  const c10::cuda::CUDAGuard guard(xq.device());
++  auto stream = at::cuda::getCurrentCUDAStream();
++  auto* o = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
++  const dim3 grid(n / 16, g);
++  const W8Cfg cfg = w8_tuned(true, n, k, 2);
++  const int use_u2 = (cfg.u >= 2) ? 1 : 0;
++#define W8GWS_LAUNCH(T)                                                                                 \
++  if (use_u2)                                                                                           \
++    w8_decode_grouped_ws_kernel<T, 4, 2><<<grid, 128, 0, stream>>>(                                     \
++        xq.data_ptr<int8_t>(), w8p.data_ptr<int64_t>(), swp.data_ptr<int64_t>(), sx.data_ptr<float>(),  \
++        o, int(m), int(n), int(k));                                                                     \
++  else                                                                                                  \
++    w8_decode_grouped_ws_kernel<T, 4, 1><<<grid, 128, 0, stream>>>(                                     \
++        xq.data_ptr<int8_t>(), w8p.data_ptr<int64_t>(), swp.data_ptr<int64_t>(), sx.data_ptr<float>(),  \
++        o, int(m), int(n), int(k));
++  if (m <= 24) { W8GWS_LAUNCH(3); }
++  else if (m <= 32) { W8GWS_LAUNCH(4); }
++  else if (m <= 48) { W8GWS_LAUNCH(6); }
++  else if (m <= 64) { W8GWS_LAUNCH(8); }
++  else {
++    w8_decode_grouped_ws_kernel<9, 4, 1><<<grid, 128, 0, stream>>>(
++        xq.data_ptr<int8_t>(), w8p.data_ptr<int64_t>(), swp.data_ptr<int64_t>(), sx.data_ptr<float>(),
++        o, int(m), int(n), int(k));
++  }
++#undef W8GWS_LAUNCH
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
++
+ void act_fp16(const at::Tensor& x, const at::Tensor& suh, at::Tensor& xr) {
+   check_act(x, suh);
+   const int64_t M = x.size(0), P = suh.numel();
+@@ -736,8 +1083,12 @@
+   m.def("act_int8_dec(Tensor x, Tensor suh, Tensor(a!) xq, Tensor(b!) sx) -> ()");
+   m.def("w8_decode_mm(Tensor(a!) out, Tensor xq, Tensor w8, Tensor sx, Tensor sw) -> ()");
+   m.def("act_int8_dec_grouped(Tensor x, Tensor suh, Tensor(a!) xq, Tensor(b!) sx) -> ()");
++  m.def("act_int8_dec_grouped_multi(Tensor x, Tensor suhp, Tensor(a!) xq, Tensor(b!) sx) -> ()");
+   m.def("w8_decode_mm_at(Tensor(a!) out, Tensor xq, Tensor w8, Tensor sx, Tensor sw, int warps, int unroll) -> ()");
+   m.def("w8_decode_grouped_mm(Tensor(a!) out, Tensor xq, Tensor w8p, Tensor swp, Tensor sx, int n, int k) -> ()");
++  m.def("w8_decode_mm_highm(Tensor(a!) out, Tensor xq, Tensor w8, Tensor sx, Tensor sw) -> ()");
++  m.def("w8_decode_mm_ws(Tensor(a!) out, Tensor xq, Tensor w8, Tensor sx, Tensor sw) -> ()");
++  m.def("w8_decode_grouped_mm_ws(Tensor(a!) out, Tensor xq, Tensor w8p, Tensor swp, Tensor sx, int n, int k) -> ()");
+ }
+ 
+ TORCH_LIBRARY_IMPL(exl3_i8_lab, CUDA, m) {
+@@ -751,4 +1102,8 @@
+   m.impl("w8_decode_grouped_mm", &exl3_i8_lab::w8_decode_grouped_mm);
+   m.impl("w8_decode_mm_at", &exl3_i8_lab::w8_decode_mm_at);
+   m.impl("act_int8_dec_grouped", &exl3_i8_lab::act_int8_dec_grouped);
++  m.impl("act_int8_dec_grouped_multi", &exl3_i8_lab::act_int8_dec_grouped_multi);
++  m.impl("w8_decode_mm_highm", &exl3_i8_lab::w8_decode_mm_highm);
++  m.impl("w8_decode_mm_ws", &exl3_i8_lab::w8_decode_mm_ws);
++  m.impl("w8_decode_grouped_mm_ws", &exl3_i8_lab::w8_decode_grouped_mm_ws);
+ }
+--- a/vllm_cmp170hx/kernels/exl3/dense_w8.py
++++ b/vllm_cmp170hx/kernels/exl3/dense_w8.py
+@@ -34,6 +34,9 @@
+ LM_HEAD = os.environ.get("VLLM_EXL3_DENSE_W8_LM_HEAD", "1") == "1"
+ SMALL_M = int(os.environ.get("VLLM_EXL3_DENSE_W8_SMALL_M", "128"))
+ DECODE = os.environ.get("VLLM_EXL3_DENSE_W8_DECODE", "0") == "1"
++DECODE_MAX_M = int(os.environ.get("VLLM_EXL3_DENSE_W8_DECODE_MAX_M", "16"))
++GROUPED_MAX_M = int(os.environ.get("VLLM_EXL3_DENSE_W8_GROUPED_MAX_M", "72"))
++HIGHM_MODE = os.environ.get("VLLM_EXL3_DENSE_W8_HIGHM_MODE", "chunk").strip().lower()
+ # Grouped projections whose groups share one suh run one activation
+ # quantisation for all groups (_w8_grouped); 0 keeps one call per group.
+ GROUPED = os.environ.get("VLLM_EXL3_DENSE_W8_GROUPED", "1") == "1"
+@@ -135,11 +138,25 @@
+         return x.new_empty((0, n))
+     xq = torch.empty((m, k), dtype=torch.int8, device=x.device)
+     sx = torch.empty((m,), dtype=torch.float32, device=x.device)
+-    if DECODE and m <= 16 and n % 16 == 0 and k % 128 == 0 and w8.is_contiguous():
++    if DECODE and m <= DECODE_MAX_M and n % 16 == 0 and k % 128 == 0 and w8.is_contiguous():
+         torch.ops.exl3_i8_lab.act_int8_dec(x, suh, xq, sx)
+-        _log(f"decode-w8d k={k} n={n}", m)
+         out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+-        torch.ops.exl3_i8_lab.w8_decode_mm(out, xq, w8, sx, sw)
++        if m <= 16:
++            _log(f"decode-w8d k={k} n={n}", m)
++            torch.ops.exl3_i8_lab.w8_decode_mm(out, xq, w8, sx, sw)
++        elif HIGHM_MODE == "ws" and m <= 72 and hasattr(torch.ops.exl3_i8_lab, "w8_decode_mm_ws"):
++            _log(f"decode-w8d-ws k={k} n={n}", m)
++            torch.ops.exl3_i8_lab.w8_decode_mm_ws(out, xq, w8, sx, sw)
++        elif hasattr(torch.ops.exl3_i8_lab, "w8_decode_mm_highm"):
++            _log(f"decode-w8d-highm k={k} n={n}", m)
++            torch.ops.exl3_i8_lab.w8_decode_mm_highm(out, xq, w8, sx, sw)
++        else:
++            # Older exl3_i8_lab.so without high-M ops; act_int8_dec already filled xq/sx identically.
++            from vllm import _custom_ops as ops
++
++            return ops.cutlass_scaled_mm(
++                xq, w8.t(), sx.view(-1, 1), sw.view(1, -1), torch.bfloat16
++            )
+         return out
+     torch.ops.exl3_i8_lab.act_int8(x, suh, xq, sx)
+     _log(f"{'decode' if m <= SMALL_M else 'prefill'} k={k} n={n}", m)
+@@ -162,6 +179,33 @@
+ # (exl3_i8_lab.act_int8_dec_grouped, register-resident) instead of a transposed copy + act_int8; same bytes.
+ GROUPED_ACT = os.environ.get("VLLM_EXL3_DENSE_W8_GROUPED_ACT", "0") == "1"
+ _tables: dict[tuple[int, ...], tuple[torch.Tensor, torch.Tensor]] = {}
++_tables_multi: dict[tuple[int, ...], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
++
++
++def prebuild_group_tables_multi(w8s: list[torch.Tensor], sws: list[torch.Tensor], suhs: list[torch.Tensor]):
++    """Device int64 tables of (w8, sw, suh) pointers per group, built before CUDA graph capture."""
++    key = (
++        tuple(w.data_ptr() for w in w8s)
++        + tuple(s.data_ptr() for s in sws)
++        + tuple(u.data_ptr() for u in suhs)
++    )
++    tab = _tables_multi.get(key)
++    if tab is None:
++        if (not all(w.is_contiguous() for w in w8s)
++                or not all(s.is_contiguous() for s in sws)
++                or not all(u.is_contiguous() for u in suhs)):
++            return None
++        if torch.cuda.is_current_stream_capturing():
++            return None
++        dev = w8s[0].device
++        tab = (
++            torch.tensor([w.data_ptr() for w in w8s], dtype=torch.int64, device=dev),
++            torch.tensor([s.data_ptr() for s in sws], dtype=torch.int64, device=dev),
++            torch.tensor([u.data_ptr() for u in suhs], dtype=torch.int64, device=dev),
++        )
++        _tables_multi[key] = tab
++    return tab
++
+ 
+ 
+ def _group_tables(w8s: list[torch.Tensor], sws: list[torch.Tensor]):
+@@ -197,7 +241,7 @@
+     m = g * t
+     xq = torch.empty((m, k), dtype=torch.int8, device=x.device)
+     sx = torch.empty((m,), dtype=torch.float32, device=x.device)
+-    if (GROUPED_ACT and DECODE and GROUPED and t <= 16 and k % 128 == 0 and x.is_contiguous()
++    if (GROUPED_ACT and DECODE and GROUPED and t <= GROUPED_MAX_M and k % 128 == 0 and x.is_contiguous()
+             and hasattr(torch.ops.exl3_i8_lab, "act_int8_dec_grouped")):
+         # Group-major rows read in place (no transposed copy); the same per-row quantisation.
+         torch.ops.exl3_i8_lab.act_int8_dec_grouped(x, suh, xq, sx)
+@@ -211,11 +255,15 @@
+     else:
+         torch.ops.exl3_i8_lab.act_int8(xs, suh, xq, sx)
+     out = torch.empty((t, g * n), dtype=torch.bfloat16, device=x.device)
+-    if DECODE and GROUPED and t <= 16 and n % 16 == 0 and k % 128 == 0:
++    if DECODE and GROUPED and t <= GROUPED_MAX_M and n % 16 == 0 and k % 128 == 0:
+         tables = _group_tables(w8s, sws)
+         if tables is not None:
+-            torch.ops.exl3_i8_lab.w8_decode_grouped_mm(out, xq, tables[0], tables[1], sx, n, k)
+-            _log(f"grouped-1launch g={g} k={k} n={n}", t)
++            if t > 16 and HIGHM_MODE == "ws" and t <= 72 and hasattr(torch.ops.exl3_i8_lab, "w8_decode_grouped_mm_ws"):
++                torch.ops.exl3_i8_lab.w8_decode_grouped_mm_ws(out, xq, tables[0], tables[1], sx, n, k)
++                _log(f"grouped-1launch-ws g={g} k={k} n={n}", t)
++            else:
++                torch.ops.exl3_i8_lab.w8_decode_grouped_mm(out, xq, tables[0], tables[1], sx, n, k)
++                _log(f"grouped-1launch g={g} k={k} n={n}", t)
+             return out
+     for i in range(g):
+         xq_i, sx_i = xq[i * t : (i + 1) * t], sx[i * t : (i + 1) * t]
+@@ -237,6 +285,41 @@
+     return out
+ 
+ 
++def _w8_grouped_multi(x: torch.Tensor, w8s: list[torch.Tensor], sws: list[torch.Tensor],
++                      suhs: list[torch.Tensor]) -> torch.Tensor:
++    """Like _w8_grouped, supporting DISTINCT per-group suh vectors (e.g. 2.34bpw wo_a)."""
++    t, g, k = x.shape
++    n = w8s[0].shape[0]
++    if t == 0:
++        return x.new_empty((0, g * n))
++    if (GROUPED_ACT and DECODE and GROUPED and t <= GROUPED_MAX_M
++            and n % 16 == 0 and k % 128 == 0 and x.is_contiguous()
++            and hasattr(torch.ops.exl3_i8_lab, "act_int8_dec_grouped_multi")):
++        tables = prebuild_group_tables_multi(w8s, sws, suhs)
++        if tables is not None:
++            m = g * t
++            xq = torch.empty((m, k), dtype=torch.int8, device=x.device)
++            sx = torch.empty((m,), dtype=torch.float32, device=x.device)
++            torch.ops.exl3_i8_lab.act_int8_dec_grouped_multi(x, tables[2], xq, sx)
++            out = torch.empty((t, g * n), dtype=torch.bfloat16, device=x.device)
++            if t > 16 and HIGHM_MODE == "ws" and t <= 72 and hasattr(torch.ops.exl3_i8_lab, "w8_decode_grouped_mm_ws"):
++                torch.ops.exl3_i8_lab.w8_decode_grouped_mm_ws(out, xq, tables[0], tables[1], sx, n, k)
++                _log(f"grouped-1launch-multi-ws g={g} k={k} n={n}", t)
++            else:
++                torch.ops.exl3_i8_lab.w8_decode_grouped_mm(out, xq, tables[0], tables[1], sx, n, k)
++                _log(f"grouped-1launch-multi g={g} k={k} n={n}", t)
++            return out
++    out = torch.empty((t, g * n), dtype=torch.bfloat16, device=x.device)
++    for i in range(g):
++        out[:, i * n : (i + 1) * n].copy_(_w8_linear(x[:, i].contiguous(), w8s[i], sws[i], suhs[i]))
++    _log(f"grouped-multi-fallback g={g} k={k} n={n}", t)
++    return out
++
++
++def _w8_grouped_multi_fake(x, w8s, sws, suhs):
++    return x.new_empty((x.shape[0], x.shape[1] * w8s[0].shape[0]))
++
++
+ def _w8_grouped_fake(x, w8s, sws, suh):
+     return x.new_empty((x.shape[0], x.shape[1] * w8s[0].shape[0]))
+ 
+@@ -317,6 +400,8 @@
+                               mutates_args=[], fake_impl=_w8_lm_head_fake)
+     direct_register_custom_op(op_name="exl3_w8_grouped", op_func=_w8_grouped,
+                               mutates_args=[], fake_impl=_w8_grouped_fake)
++    direct_register_custom_op(op_name="exl3_w8_grouped_multi", op_func=_w8_grouped_multi,
++                              mutates_args=[], fake_impl=_w8_grouped_multi_fake)
+     _registered = True
+ 
+ 
+--- a/vllm_cmp170hx/kernels/exl3/quant.py
++++ b/vllm_cmp170hx/kernels/exl3/quant.py
+@@ -914,6 +914,19 @@
+             and all(w.w8_mode for w in weights)
+             and all(torch.equal(w.suh.data, weights[0].suh.data) for w in weights[1:])
+         )
++        self.w8_grouped_multi = (
++            dense_w8.GROUPED
++            and len(weights) > 1
++            and all(
++                w.w8_mode and w.w8.is_contiguous() and w.sw.is_contiguous() and w.suh.is_contiguous()
++                for w in weights
++            )
++            and hasattr(dense_w8, "prebuild_group_tables_multi")
++        )
++        if self.w8_grouped_multi and not self.w8_grouped:
++            dense_w8.prebuild_group_tables_multi(
++                [w.w8 for w in weights], [w.sw for w in weights], [w.suh for w in weights]
++            )
+ 
+     def apply(self, layer, x, bias=None):
+         raise ValueError("Grouped EXL3 projections run through apply_grouped")
+@@ -937,6 +950,20 @@
+             if output.dtype != self.out_dtype:
+                 output = output.to(self.out_dtype)
+             return output
++        if getattr(self, "w8_grouped_multi", False) and x.shape[0] <= 72:
++            from vllm_cmp170hx.kernels.exl3 import dense_w8 as _dw8
++
++            if x.shape[0] <= getattr(_dw8, "GROUPED_MAX_M", 72):
++                weights = layer.exl3_weights
++                output = torch.ops.vllm.exl3_w8_grouped_multi(
++                    x.contiguous(),
++                    [w.w8 for w in weights],
++                    [w.sw for w in weights],
++                    [w.suh for w in weights],
++                )
++                if output.dtype != self.out_dtype:
++                    output = output.to(self.out_dtype)
++                return output
+         outputs = [
+             self._run(weight, row_chunk, x[:, group].contiguous())
+             for group, (weight, row_chunk) in enumerate(

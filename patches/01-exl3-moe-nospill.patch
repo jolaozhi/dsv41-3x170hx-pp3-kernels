@@ -1,0 +1,660 @@
+--- a/csrc/exl3/moe_prefill.cu
++++ b/csrc/exl3/moe_prefill.cu
+@@ -1584,7 +1584,8 @@
+   const uint32_t b_lane =
+       smem + (lane >> 4) * (S::kTileRows * kKC * 2) + (lane & 7) * (kKC * 2);
+   // Trellis words of this lane's window in the warp's first tile of step 0.
+-  uint32_t w_lane[Ring::kLoadWords];
++  constexpr int kWLaneWords = (S::kCodebook == 3 || S::kCodebook == 4) ? 2 : Ring::kLoadWords;
++  uint32_t w_lane[kWLaneWords];
+   int shift;
+   bool q4n_zero_hi = false;
+   if constexpr (S::kCodebook == 3 || S::kCodebook == 4) {
+@@ -1603,8 +1604,6 @@
+       w_lane[0] = base + 4 * w0;
+       w_lane[1] = base + 4 * w1;
+     }
+-#pragma unroll
+-    for (int i = 2; i < Ring::kLoadWords; ++i) w_lane[i] = w_lane[1];
+   } else {
+     const LaneWindow<S::kBitsX2> window(lane);
+     shift = window.shift;
+@@ -1626,65 +1625,129 @@
+     __syncthreads();
+     if (chunk + S::kStages - 1 < S::kChunks) load();
+     copy_commit();
+-#pragma unroll
++#pragma unroll 1
+     for (int step = 0; step < kSteps; ++step) {
+-      uint32_t a[TPW][4];
++      const uint32_t bsrc = b_lane + read + ((x ^ (2 * step)) * 16);
++      constexpr bool kHiOnly = (kPlanes == 1 || kPlanes == 3);
++      if constexpr (TPW > 1 && kPlanes != 3) {
++        // When TPW > 1, iterate j outer (unrolled, fenced per j) so only one
++        // A fragment (4 regs) is live across the kG groups while keeping sum
++        // in registers (bit-exact: identical chunk/step order per (j, g)).
+ #pragma unroll
+-      for (int j = 0; j < TPW; ++j) {
+-        const uint32_t tile_off =
+-            read + step * (S::kBlockTiles * S::kTileBytes) + j * S::kTileBytes;
+-        if constexpr (S::kCodebook == 3 || S::kCodebook == 4) {
+-          const uint32_t lo = lds32(w_lane[1] + tile_off);
+-          const uint32_t hi = q4n_zero_hi ? 0u : lds32(w_lane[0] + tile_off);
+-          q4n_fragment<S::kBitsX2, S::kCodebook>(hi, lo, shift, a[j]);
+-        } else {
+-          uint32_t words[Ring::kLoadWords];
++        for (int j = 0; j < TPW; ++j) {
++          uint32_t aj[4];
++          const uint32_t tile_off =
++              read + step * (S::kBlockTiles * S::kTileBytes) + j * S::kTileBytes;
++          if constexpr (S::kCodebook == 3 || S::kCodebook == 4) {
++            const uint32_t lo = lds32(w_lane[1] + tile_off);
++            const uint32_t hi = q4n_zero_hi ? 0u : lds32(w_lane[0] + tile_off);
++            q4n_fragment<S::kBitsX2, S::kCodebook>(hi, lo, shift, aj);
++          } else {
++            uint32_t words[Ring::kLoadWords];
+ #pragma unroll
+-          for (int i = 0; i < Ring::kLoadWords; ++i) {
+-            words[i] = lds32(w_lane[i] + tile_off);
++            for (int i = 0; i < Ring::kLoadWords; ++i) {
++              words[i] = lds32(w_lane[i] + tile_off);
++            }
++            decode_fragment<S::kBitsX2>(words, shift, aj);
+           }
+-          decode_fragment<S::kBitsX2>(words, shift, a[j]);
+-        }
+-      }
+-      const uint32_t bsrc = b_lane + read + ((x ^ (2 * step)) * 16);
+-      uint32_t b[2][4];
+-      ldmatrix4_at(bsrc, b[0]);
++          uint32_t b[kHiOnly ? 2 : 4];
+ #pragma unroll
+-      for (int g = 0; g < kG; ++g) {
+-        if (g + 1 < kG)
+-          ldmatrix4_at(bsrc + (g + 1) * 8 * kKC * 2, b[(g + 1) & 1]);
+-        const uint32_t (&bg)[4] = b[g & 1];
++          for (int g = 0; g < kG; ++g) {
++            if constexpr (kHiOnly) {
++              ldmatrix2_at(bsrc + g * 8 * kKC * 2, b);
++            } else {
++              ldmatrix4_at(bsrc + g * 8 * kKC * 2, b);
++            }
++            float d[4];
++            if constexpr (kPlanes == 1) {
++              mma(aj, b[0], b[1], zero, d);
++            } else if constexpr (kPlanes == 2) {
++              float dl[4];
++              mma(aj, b[2], b[3], zero, dl);
++              mma(aj, b[0], b[1], zero, d);
++#pragma unroll
++              for (int i = 0; i < 4; ++i) d[i] = __fadd_rn(d[i], dl[i]);
++            } else {
++              mma(aj, b[2], b[3], zero, d);
++              mma(aj, b[0], b[1], d, d);
++            }
++#pragma unroll
++            for (int i = 0; i < 4; ++i)
++              sum[j][g][i] = __fadd_rn(sum[j][g][i], d[i]);
++          }
++          asm volatile("" ::: "memory");
++        }
++      } else {
++        uint32_t a[TPW][4];
+ #pragma unroll
+         for (int j = 0; j < TPW; ++j) {
+-          // The k16 low products (C = 0, lo magnitude) seed the high MMA, so
+-          // one truncating accumulate at hi magnitude per k16; the k16
+-          // partial is then summed in FP32 (RN) in increasing k.
+-          // kPlanes (VLLM_EXL3_MOE_PREFILL_ONE_PLANE, prefill families only):
+-          // 1 -- the FP16 hi plane alone (activation rounded once to FP16), one
+-          // MMA per k16; 2 -- both planes as independent MMAs added in FP32 RN
+-          // (no lo -> hi dependency); 0 -- the shipped lo-seeded pair.
+-          // 3 (lab "acc"): the hi plane alone, accumulated inside the MMA
+-          // across k (tensor-core summation order, no per-k16 FP32 add).
+-          if constexpr (kPlanes == 3) {
+-            mma(a[j], bg[0], bg[1], sum[j][g], sum[j][g]);
+-            continue;
++          const uint32_t tile_off =
++              read + step * (S::kBlockTiles * S::kTileBytes) + j * S::kTileBytes;
++          if constexpr (S::kCodebook == 3 || S::kCodebook == 4) {
++            const uint32_t lo = lds32(w_lane[1] + tile_off);
++            const uint32_t hi = q4n_zero_hi ? 0u : lds32(w_lane[0] + tile_off);
++            q4n_fragment<S::kBitsX2, S::kCodebook>(hi, lo, shift, a[j]);
++          } else {
++            uint32_t words[Ring::kLoadWords];
++#pragma unroll
++            for (int i = 0; i < Ring::kLoadWords; ++i) {
++              words[i] = lds32(w_lane[i] + tile_off);
++            }
++            decode_fragment<S::kBitsX2>(words, shift, a[j]);
++          }
++        }
++        constexpr bool kPrefetchB = (TPW == 1);
++        uint32_t b[kPrefetchB ? 2 : 1][kHiOnly ? 2 : 4];
++        auto load_b = [&](uint32_t addr, uint32_t (&dst)[kHiOnly ? 2 : 4]) {
++          if constexpr (kHiOnly) {
++            ldmatrix2_at(addr, dst);
++          } else {
++            ldmatrix4_at(addr, dst);
+           }
+-          float d[4];
+-          if constexpr (kPlanes == 1) {
+-            mma(a[j], bg[0], bg[1], zero, d);
+-          } else if constexpr (kPlanes == 2) {
+-            float dl[4];
+-            mma(a[j], bg[2], bg[3], zero, dl);
+-            mma(a[j], bg[0], bg[1], zero, d);
++        };
++        if constexpr (kPrefetchB) {
++          load_b(bsrc, b[0]);
++        }
+ #pragma unroll
+-            for (int i = 0; i < 4; ++i) d[i] = __fadd_rn(d[i], dl[i]);
++        for (int g = 0; g < kG; ++g) {
++          if constexpr (kPrefetchB) {
++            if (g + 1 < kG) load_b(bsrc + (g + 1) * 8 * kKC * 2, b[(g + 1) & 1]);
+           } else {
+-            mma(a[j], bg[2], bg[3], zero, d);
+-            mma(a[j], bg[0], bg[1], d, d);
++            load_b(bsrc + g * 8 * kKC * 2, b[0]);
+           }
++          const uint32_t (&bg)[kHiOnly ? 2 : 4] = b[kPrefetchB ? (g & 1) : 0];
+ #pragma unroll
+-          for (int i = 0; i < 4; ++i)
+-            sum[j][g][i] = __fadd_rn(sum[j][g][i], d[i]);
++          for (int j = 0; j < TPW; ++j) {
++            // The k16 low products (C = 0, lo magnitude) seed the high MMA, so
++            // one truncating accumulate at hi magnitude per k16; the k16
++            // partial is then summed in FP32 (RN) in increasing k.
++            // kPlanes (VLLM_EXL3_MOE_PREFILL_ONE_PLANE, prefill families only):
++            // 1 -- the FP16 hi plane alone (activation rounded once to FP16), one
++            // MMA per k16; 2 -- both planes as independent MMAs added in FP32 RN
++            // (no lo -> hi dependency); 0 -- the shipped lo-seeded pair.
++            // 3 (lab "acc"): the hi plane alone, accumulated inside the MMA
++            // across k (tensor-core summation order, no per-k16 FP32 add).
++            if constexpr (kPlanes == 3) {
++              mma(a[j], bg[0], bg[1], sum[j][g], sum[j][g]);
++              continue;
++            }
++            float d[4];
++            if constexpr (kPlanes == 1) {
++              mma(a[j], bg[0], bg[1], zero, d);
++            } else if constexpr (kPlanes == 2) {
++              float dl[4];
++              mma(a[j], bg[2], bg[3], zero, dl);
++              mma(a[j], bg[0], bg[1], zero, d);
++#pragma unroll
++              for (int i = 0; i < 4; ++i) d[i] = __fadd_rn(d[i], dl[i]);
++            } else {
++              mma(a[j], bg[2], bg[3], zero, d);
++              mma(a[j], bg[0], bg[1], d, d);
++            }
++#pragma unroll
++            for (int i = 0; i < 4; ++i)
++              sum[j][g][i] = __fadd_rn(sum[j][g][i], d[i]);
++          }
+         }
+       }
+     }
+@@ -1749,7 +1812,7 @@
+   const int warp = threadIdx.x >> 5;
+   int acc[TPW][kG][4];
+   int acch[kSplit ? TPW : 1][kSplit ? kG : 1][4];
+-  float facc[TPW][kG][4];
++  float facc[kBlock ? TPW : 1][kBlock ? kG : 1][kBlock ? 4 : 1];
+ #pragma unroll
+   for (int j = 0; j < TPW; ++j)
+ #pragma unroll
+@@ -1757,24 +1820,17 @@
+ #pragma unroll
+       for (int i = 0; i < 4; ++i) {
+         acc[j][g][i] = 0;
+-        facc[j][g][i] = 0.0f;
++        if constexpr (kBlock) facc[j][g][i] = 0.0f;
+         if constexpr (kSplit) acch[j][g][i] = 0;
+       }
+-  // Block metadata (scales, then sums) of this lane's token rows 8 g + 2 t + c.
+-  const float* meta[kG][2];
+-  {
+-    const int t = lane & 3;
+-#pragma unroll
+-    for (int g = 0; g < kG; ++g)
+-#pragma unroll
+-      for (int c = 0; c < 2; ++c) {
+-        const int r = 8 * g + 2 * t + c;
+-        const int64_t pos = first + (r < rows ? r : 0);
+-        meta[g][c] = reinterpret_cast<const float*>(
+-            reinterpret_cast<const unsigned char*>(
+-                p.operand + pos * S::kRowHalves + int64_t(pi) * 2 * S::kK + S::kK) +
+-            S::kK);
+-      }
++  // Block metadata base pointer (computed per row only at 128-k block boundaries
++  // instead of pinning kG * 2 64-bit pointers across the whole K loop).
++  const unsigned char* meta_base = nullptr;
++  if constexpr (kBlock) {
++    meta_base = reinterpret_cast<const unsigned char*>(
++                    p.operand + int64_t(first) * S::kRowHalves +
++                    int64_t(pi) * 2 * S::kK + S::kK) +
++                S::kK;
+   }
+   const int start = R::start(lane);
+   const uint32_t wbase = smem + S::kStageW + TPW * warp * S::kTileBytes;
+@@ -1810,7 +1866,7 @@
+     __syncthreads();
+     if (chunk + S::kStages - 1 < S::kChunks) load();
+     copy_commit();
+-#pragma unroll
++#pragma unroll (kBlock ? 1 : kSteps / 2)
+     for (int s = 0; s < kSteps / 2; ++s) {
+       uint32_t a[TPW][4];
+       uint32_t ah[kSplit ? TPW : 1][4];
+@@ -1881,13 +1937,20 @@
+     if constexpr (kBlock) {
+       if ((chunk & 1) == 1) {   // end of 128-k block chunk / 2
+         const int blk = chunk >> 1;
++        const int t = lane & 3;
++        constexpr int64_t kMetaRowBytes = int64_t(S::kRowHalves) * 2;
+ #pragma unroll
+         for (int g = 0; g < kG; ++g) {
+           float sc[2], off[2];
+ #pragma unroll
+           for (int c = 0; c < 2; ++c) {
+-            sc[c] = __ldg(meta[g][c] + blk);
+-            off[c] = 15.0f * __ldg(meta[g][c] + S::kK / 128 + blk);
++            const int r = 8 * g + 2 * t + c;
++            const unsigned char* mb = meta_base;
++            asm volatile("" : "+l"(mb));
++            const float* mp = reinterpret_cast<const float*>(
++                mb + int64_t(r < rows ? r : 0) * kMetaRowBytes);
++            sc[c] = __ldg(mp + blk);
++            off[c] = 15.0f * __ldg(mp + S::kK / 128 + blk);
+           }
+ #pragma unroll
+           for (int j = 0; j < TPW; ++j)
+@@ -1990,59 +2053,146 @@
+   constexpr int kCopies = (kStageVectors + kThreads - 1) / kThreads;
+   constexpr int kOperandAdvance = kI8 ? kKC : kKC * 2;  // bytes per thread and chunk
+   const int padded_rows = (rows + 7) & ~7;
+-  const char* src[kCopies];
+-  uint32_t dst[kCopies];
+-  int size[kCopies];  // -1: a slot this thread never copies
+-  int advance[kCopies];
+-#pragma unroll
+-  for (int j = 0; j < kCopies; ++j) {
+-    const int v = tid + j * kThreads;
+-    // A dead slot addresses the last live vector; its copy is never issued.
+-    const int at = v < kStageVectors ? v : kStageVectors - 1;
+-    if (kI8 && at < kOperandVectors) {
+-      // INT8 row r (in the lo region: K halves past the row's hi plane),
+-      // vector c of the chunk stored at c ^ ((r >> 1) & 3).
+-      const int r = at / 4;
+-      const int c = at & 3;
+-      src[j] = reinterpret_cast<const char*>(
++  constexpr bool kOpExact256 = (kOperandVectors == kThreads);
++  constexpr bool kOpExact1024 = (!kI8 && kOperandVectors == 4 * kThreads);
++  constexpr int kOpWaves = (kOperandVectors + kThreads - 1) / kThreads;
++  constexpr int kSrcSlots = kOpExact1024 ? (kCopies - 2) : kCopies;
++  const char* src[kSrcSlots];
++  uint32_t dst0 = 0;
++  int size0 = -1;
++  int size1 = -1;
++  const auto init_weight_src = [&](int w_at) -> const char* {
++    return reinterpret_cast<const char*>(trellis) +
++           (int64_t(w_at / kStepVectors) * S::kTilesN +
++            int64_t(cb) * S::kBlockTiles) *
++               S::kTileBytes +
++           (w_at % kStepVectors) * 16;
++  };
++
++  if constexpr (kOpExact256) {
++    // kI8 prefill (64 rows x 4 vec = 256): slot 0 is operand, slots 1.. are pure weights.
++    const int r = tid >> 2;
++    const int c = tid & 3;
++    src[0] = reinterpret_cast<const char*>(
++                 operand + int64_t(r < rows ? r : 0) * S::kRowHalves + S::kK) +
++             c * 16;
++    dst0 = smem + r * 64 + ((c ^ ((r >> 1) & 3)) * 16);
++    size0 = r < padded_rows ? (r < rows ? 16 : 0) : -1;
++#pragma unroll
++    for (int j = 1; j < kCopies; ++j) {
++      const int v = tid + j * kThreads;
++      const int at = v < kStageVectors ? v : kStageVectors - 1;
++      src[j] = init_weight_src(at - kOperandVectors);
++    }
++  } else if constexpr (kOpExact1024) {
++    // FP16 prefill (64 rows x 2 parts x 8 vec = 1024): src[0..1] cover part 0;
++    // part 1 uses the exact same pointers + 2 * S::kK bytes.
++    const int r0 = tid >> 3;
++    const int r1 = r0 + 32;
++    const int c = tid & 7;
++    src[0] = reinterpret_cast<const char*>(
++        operand + int64_t(r0 < rows ? r0 : 0) * S::kRowHalves + c * 8);
++    src[1] = reinterpret_cast<const char*>(
++        operand + int64_t(r1 < rows ? r1 : 0) * S::kRowHalves + c * 8);
++    dst0 = smem + r0 * (kKC * 2) + ((c ^ (r0 & 7)) * 16);
++    size0 = r0 < padded_rows ? (r0 < rows ? 16 : 0) : -1;
++    size1 = r1 < padded_rows ? (r1 < rows ? 16 : 0) : -1;
++#pragma unroll
++    for (int j = 4; j < kCopies; ++j) {
++      const int v = tid + j * kThreads;
++      const int at = v < kStageVectors ? v : kStageVectors - 1;
++      src[j - 2] = init_weight_src(at - kOperandVectors);
++    }
++  } else {
++    // Decode tiles (8 rows) or general case: slot 0 may be operand or weight; slots 1.. are weights.
++    const int at0 = tid < kStageVectors ? tid : kStageVectors - 1;
++    if (kI8 && at0 < kOperandVectors) {
++      const int r = at0 / 4;
++      const int c = at0 & 3;
++      src[0] = reinterpret_cast<const char*>(
+                    operand + int64_t(r < rows ? r : 0) * S::kRowHalves + S::kK) +
+                c * 16;
+-      dst[j] = smem + r * 64 + ((c ^ ((r >> 1) & 3)) * 16);
+-      size[j] =
+-          v < kOperandVectors && r < padded_rows ? (r < rows ? 16 : 0) : -1;
+-      advance[j] = kOperandAdvance;
+-    } else if (at < kOperandVectors) {
+-      const int part = at / (8 * S::kTileRows);
+-      const int r = (at / 8) % S::kTileRows;
+-      const int c = at & 7;
+-      src[j] = reinterpret_cast<const char*>(
++      dst0 = smem + r * 64 + ((c ^ ((r >> 1) & 3)) * 16);
++      size0 = tid < kOperandVectors && r < padded_rows ? (r < rows ? 16 : 0) : -1;
++    } else if (at0 < kOperandVectors) {
++      const int part = at0 / (8 * S::kTileRows);
++      const int r = (at0 / 8) % S::kTileRows;
++      const int c = at0 & 7;
++      src[0] = reinterpret_cast<const char*>(
+           operand + int64_t(r < rows ? r : 0) * S::kRowHalves + part * S::kK +
+           c * 8);
+-      dst[j] = smem + part * (S::kTileRows * (kKC * 2)) + r * (kKC * 2) +
+-               ((c ^ (r & 7)) * 16);
+-      size[j] =
+-          v < kOperandVectors && r < padded_rows ? (r < rows ? 16 : 0) : -1;
+-      advance[j] = kOperandAdvance;
++      dst0 = smem + part * (S::kTileRows * (kKC * 2)) + r * (kKC * 2) +
++             ((c ^ (r & 7)) * 16);
++      size0 = tid < kOperandVectors && r < padded_rows ? (r < rows ? 16 : 0) : -1;
+     } else {
+-      const int w = at - kOperandVectors;
+-      src[j] = reinterpret_cast<const char*>(trellis) +
+-               (int64_t(w / kStepVectors) * S::kTilesN +
+-                int64_t(cb) * S::kBlockTiles) *
+-                   S::kTileBytes +
+-               (w % kStepVectors) * 16;
+-      dst[j] = smem + S::kStageW + w * 16;
+-      size[j] = v < kStageVectors ? 16 : -1;
+-      advance[j] = S::kWChunk;
++      src[0] = init_weight_src(at0 - kOperandVectors);
++      dst0 = smem + S::kStageW + (at0 - kOperandVectors) * 16;
++      size0 = tid < kStageVectors ? 16 : -1;
++    }
++#pragma unroll
++    for (int j = 1; j < kCopies; ++j) {
++      const int v = tid + j * kThreads;
++      const int at = v < kStageVectors ? v : kStageVectors - 1;
++      src[j] = init_weight_src(at - kOperandVectors);
+     }
+   }
+   uint32_t stage = 0;
+ 
+   auto load = [&]() {
++    if constexpr (kOpExact256) {
++      if (size0 >= 0) {
++        copy16_to(dst0 + stage, src[0], size0);
++        src[0] += kOperandAdvance;
++      }
++#pragma unroll
++      for (int j = 1; j < kCopies; ++j) {
++        if ((j + 1) * kThreads <= kStageVectors ||
++            tid + j * kThreads < kStageVectors) {
++          const uint32_t dst_w =
++              smem + S::kStageW + (tid + j * kThreads - kOperandVectors) * 16;
++          copy16_to(dst_w + stage, src[j], 16);
++          src[j] += S::kWChunk;
++        }
++      }
++    } else if constexpr (kOpExact1024) {
++      constexpr uint32_t kPartBytes = S::kTileRows * (kKC * 2);
++      constexpr int64_t kPartSrcBytes = int64_t(S::kK) * 2;
++      if (size0 >= 0) {
++        copy16_to(dst0 + stage, src[0], size0);
++        copy16_to(dst0 + kPartBytes + stage, src[0] + kPartSrcBytes, size0);
++        src[0] += kOperandAdvance;
++      }
++      if (size1 >= 0) {
++        constexpr uint32_t kHalfRowsBytes = 32 * (kKC * 2);
++        copy16_to(dst0 + kHalfRowsBytes + stage, src[1], size1);
++        copy16_to(dst0 + kHalfRowsBytes + kPartBytes + stage, src[1] + kPartSrcBytes, size1);
++        src[1] += kOperandAdvance;
++      }
+ #pragma unroll
+-    for (int j = 0; j < kCopies; ++j) {
+-      if (size[j] >= 0) {
+-        copy16_to(dst[j] + stage, src[j], size[j]);
+-        src[j] += advance[j];
++      for (int j = 4; j < kCopies; ++j) {
++        if ((j + 1) * kThreads <= kStageVectors ||
++            tid + j * kThreads < kStageVectors) {
++          const uint32_t dst_w =
++              smem + S::kStageW + (tid + j * kThreads - kOperandVectors) * 16;
++          copy16_to(dst_w + stage, src[j - 2], 16);
++          src[j - 2] += S::kWChunk;
++        }
++      }
++    } else {
++      constexpr int kAdv0 = (kOpWaves == 0) ? int(S::kWChunk) : kOperandAdvance;
++      if (size0 >= 0) {
++        copy16_to(dst0 + stage, src[0], size0);
++        src[0] += (tid < kOperandVectors) ? kAdv0 : int(S::kWChunk);
++      }
++#pragma unroll
++      for (int j = 1; j < kCopies; ++j) {
++        if ((j + 1) * kThreads <= kStageVectors ||
++            tid + j * kThreads < kStageVectors) {
++          const uint32_t dst_w =
++              smem + S::kStageW + (tid + j * kThreads - kOperandVectors) * 16;
++          copy16_to(dst_w + stage, src[j], 16);
++          src[j] += S::kWChunk;
++        }
+       }
+     }
+     stage = next_stage<S>(stage);
+@@ -2769,7 +2919,7 @@
+                   <<<warp_grid(2 * assignments), 32 * kOperandWarps, 0, stream>>>(
+                       table, operand, unscale, 2, 0);
+               C10_CUDA_KERNEL_LAUNCH_CHECK();
+-              launch_gemm<GateUp, 5>(p, items, stream);
++              launch_gemm_items<I8Shape<GateUp, 1, GateUp::kStages>, 5>(p, max_tiles, stream);
+             }
+             break;
+           default: launch_gemm<GateUp>(p, items, stream); break;
+@@ -2843,7 +2993,7 @@
+                 <<<warp_grid(assignments), 32 * kOperandWarps, 0, stream>>>(
+                     table, operand, unscale, 1, 2);
+             C10_CUDA_KERNEL_LAUNCH_CHECK();
+-            launch_gemm<Down, 5>(p, items, stream);
++            launch_gemm_items<I8Shape<Down, 1, Down::kStages>, 5>(p, max_tiles, stream);
+           }
+           break;
+         case 6: launch_gemm<Down, 1>(p, items, stream); break;
+--- a/csrc/exl3/moe_v2.cu
++++ b/csrc/exl3/moe_v2.cu
+@@ -540,17 +540,6 @@
+                   p.halves + (assignment * p.projections + pi) * row_halves +
+                   (gq >> 2) * (row_halves / 2) + kt0 * 16) + t;
+   }
+-  // 2^-e of the rows this lane stores: 4g + 2t + c (lanes t < 2).
+-  float unscale[kGroups][2];
+-#pragma unroll
+-  for (int g = 0; g < kGroups; ++g) {
+-#pragma unroll
+-    for (int c = 0; c < 2; ++c) {
+-      const int r = 4 * g + 2 * (t & 1) + c;
+-      const int64_t assignment = __shfl_sync(0xffffffffu, row_of, r < rows ? r : 0);
+-      unscale[g][c] = __ldg(p.unscale + (assignment * p.projections + pi) * slices + slice);
+-    }
+-  }
+   const uint16_t* step = trellis + (int64_t(kt0) * tiles_n + n0) * Ring::kTileHalfwords;
+   const int64_t stride = tiles_n * Ring::kTileHalfwords;
+   const uint32_t* wp[Ring::kLoadWords];
+@@ -558,17 +547,17 @@
+   for (int i = 0; i < Ring::kLoadWords; ++i) {
+     wp[i] = reinterpret_cast<const uint32_t*>(step) + window.word[i];
+   }
+-  uint32_t words[kNT][Ring::kLoadWords];
+-  auto fetch = [&](int j) {
++  // Double-buffer only 2 trellis tiles in registers (instead of kNT = 5, cutting
++  // 20 -> 8 regs while keeping fetch(j+1) overlapped with decode+MMA of j).
++  uint32_t wbuf[2][Ring::kLoadWords];
++  auto fetch_at = [&](int slot, int j) {
+     if constexpr (kAligned) {
+ #pragma unroll
+-      for (int i = 0; i < Ring::kLoadWords; ++i) words[j][i] = __ldg(wp[i] + j * kTileWords);
++      for (int i = 0; i < Ring::kLoadWords; ++i) wbuf[slot][i] = __ldg(wp[i] + j * kTileWords);
+     } else {
+-      load_lane_words<10>(step + j * Ring::kTileHalfwords, window, false, words[j]);
++      load_lane_words<10>(step + j * Ring::kTileHalfwords, window, false, wbuf[slot]);
+     }
+   };
+-#pragma unroll
+-  for (int j = 0; j < kNT; ++j) fetch(j);
+   uint2 bnext[kGroups];
+ #pragma unroll
+   for (int g = 0; g < kGroups; ++g) bnext[g] = bok[g] ? __ldg(bsrc[g]) : make_uint2(0u, 0u);
+@@ -585,6 +574,7 @@
+   constexpr int kStepBytes = kNT * Ring::kTileHalfwords * 2;
+   const char* ahead = reinterpret_cast<const char*>(step + kLaneAhead * stride) +
+                       min(lane * 128, kStepBytes - 1);
++  fetch_at(0, 0);
+ #pragma unroll 1
+   for (int kt = 0; kt < kKT; ++kt) {
+     if (lane * 128 < kStepBytes + 127 && kt + kLaneAhead < kKT) {
+@@ -598,17 +588,23 @@
+       b[g] = bnext[g];
+       if (more && bok[g]) bnext[g] = __ldg(bsrc[g] + 4 * (kt + 1));
+     }
+-    if constexpr (kAligned) {
+-#pragma unroll
+-      for (int i = 0; i < Ring::kLoadWords; ++i) wp[i] += stride / 2;
+-    } else {
+-      step += stride;
+-    }
+ #pragma unroll
+     for (int j = 0; j < kNT; ++j) {
++      const int cur = j & 1;
++      const int nxt = cur ^ 1;
++      if (j + 1 < kNT) {
++        fetch_at(nxt, j + 1);
++      } else {
++        if constexpr (kAligned) {
++#pragma unroll
++          for (int i = 0; i < Ring::kLoadWords; ++i) wp[i] += stride / 2;
++        } else {
++          step += stride;
++        }
++        if (more) fetch_at(nxt, 0);
++      }
+       uint32_t a[4];
+-      decode_lane_fragment_mul1<10>(words[j], window.shift, a);
+-      if (more) fetch(j);
++      decode_lane_fragment_mul1<10>(wbuf[cur], window.shift, a);
+ #pragma unroll
+       for (int g = 0; g < kGroups; ++g) {
+         float d[4];
+@@ -620,6 +616,7 @@
+   }
+   // Lanes t < 2 hold the high sums of rows 4g + 2t + {0, 1}; lane t + 2 the
+   // low sums of the same rows and columns.
++  // Load 2^-e in epilogue rather than keeping unscale[kGroups][2] live in K loop.
+   const int64_t n_stride = int64_t(p.n_tiles) * 16;
+ #pragma unroll
+   for (int g = 0; g < kGroups; ++g) {
+@@ -627,6 +624,7 @@
+     for (int c = 0; c < 2; ++c) {
+       const int r = 4 * g + 2 * (t & 1) + c;
+       const int64_t assignment = __shfl_sync(0xffffffffu, row_of, r < rows ? r : 0);
++      const float unscale_gc = __ldg(p.unscale + (assignment * p.projections + pi) * slices + slice);
+ #pragma unroll
+       for (int j = 0; j < kNT; ++j) {
+ #pragma unroll
+@@ -635,7 +633,7 @@
+           const float low = __shfl_xor_sync(0xffffffffu, acc[j][g][i], 2);
+           if (t < 2 && r < rows) {
+             out[assignment * n_stride + (n0 + j) * 16 + gq + 8 * h] =
+-                __fmul_rn(__fadd_rn(acc[j][g][i], low), unscale[g][c]);
++                __fmul_rn(__fadd_rn(acc[j][g][i], low), unscale_gc);
+           }
+         }
+       }
+--- a/csrc/exl3/gemm.cu
++++ b/csrc/exl3/gemm.cu
+@@ -191,7 +191,13 @@
+   const int chunks = (FixedK ? FixedK : p.k) / BK;
+   const int64_t tile_col0 = col0 / 16;
+ 
+-  uint32_t words[Cfg::kDepth][Cfg::kTasksPerThread][Ring::kLoadWords];
++  // When kAsyncStages != 0, raw packed trellis words already sit in shared
++  // memory (s.packed), so stash() reads them directly instead of pinning a
++  // second copy in registers.
++  constexpr int kRegWordsDepth = Cfg::kAsyncStages != 0 ? 1 : Cfg::kDepth;
++  constexpr int kRegWordsTasks = Cfg::kAsyncStages != 0 ? 1 : Cfg::kTasksPerThread;
++  constexpr int kRegWordsLen = Cfg::kAsyncStages != 0 ? 1 : Ring::kLoadWords;
++  uint32_t words[kRegWordsDepth][kRegWordsTasks][kRegWordsLen];
+   // Activation staging lives beside the trellis words: a deeper prefetch must
+   // not overwrite the activations of a chunk that has not been published yet.
+   float4 staged[Cfg::kDepth][Cfg::kAPerThread];
+@@ -222,23 +228,20 @@
+   };
+ 
+   auto fetch = [&](int slot, int chunk) {
++    if constexpr (Cfg::kAsyncStages == 0) {
+ #pragma unroll
+-    for (int t = 0; t < Cfg::kTasksPerThread; ++t) {
+-      const int tile = (tid + t * T) >> 5;
+-      const int tile_row = tile / Cfg::kTileCols;
+-      const int tile_col = tile % Cfg::kTileCols;
+-      const int64_t index = (int64_t(chunk) * Cfg::kTileRows + tile_row) * tiles_n +
+-                            tile_col0 + tile_col;
+-      const uint16_t* ring = trellis + index * Ring::kTileHalfwords;
+-      if constexpr (Cfg::kAsyncStages != 0) {
+-#pragma unroll
+-        for (int i = 0; i < Ring::kLoadWords; ++i) {
+-          words[slot][t][i] = s.packed[chunk % Cfg::kAsyncStages][tile][window.word[i]];
++      for (int t = 0; t < Cfg::kTasksPerThread; ++t) {
++        const int tile = (tid + t * T) >> 5;
++        const int tile_row = tile / Cfg::kTileCols;
++        const int tile_col = tile % Cfg::kTileCols;
++        const int64_t index = (int64_t(chunk) * Cfg::kTileRows + tile_row) * tiles_n +
++                              tile_col0 + tile_col;
++        const uint16_t* ring = trellis + index * Ring::kTileHalfwords;
++        if constexpr (Cfg::kShflLoad) {
++          load_lane_words_shfl<kBitsX2>(ring, window, aligned, words[slot][t]);
++        } else {
++          load_lane_words<kBitsX2>(ring, window, aligned, words[slot][t]);
+         }
+-      } else if constexpr (Cfg::kShflLoad) {
+-        load_lane_words_shfl<kBitsX2>(ring, window, aligned, words[slot][t]);
+-      } else {
+-        load_lane_words<kBitsX2>(ring, window, aligned, words[slot][t]);
+       }
+     }
+     if (forms_input) {
+@@ -286,7 +289,16 @@
+       const int tile_row = tile / Cfg::kTileCols;
+       const int tile_col = tile % Cfg::kTileCols;
+       float value[8];
+-      decode_lane<kBitsX2, kCodebook>(words[slot][t], window.shift, value);
++      if constexpr (Cfg::kAsyncStages != 0) {
++        uint32_t wtmp[Ring::kLoadWords];
++#pragma unroll
++        for (int i = 0; i < Ring::kLoadWords; ++i) {
++          wtmp[i] = s.packed[chunk % Cfg::kAsyncStages][tile][window.word[i]];
++        }
++        decode_lane<kBitsX2, kCodebook>(wtmp, window.shift, value);
++      } else {
++        decode_lane<kBitsX2, kCodebook>(words[slot][t], window.shift, value);
++      }
+ #pragma unroll
+       for (int j = 0; j < 8; ++j) {
+         auto& weight = s.w[buffer][tile_row * 16 + lane_tile_row(lane, j)]

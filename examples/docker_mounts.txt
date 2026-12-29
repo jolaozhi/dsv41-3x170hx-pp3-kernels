@@ -1,0 +1,12 @@
+# Add these read-only bind mounts to `docker run` in start.sh (after building ./dist/ via scripts/build_all.sh).
+# Replace <DIST_DIR> with the absolute path to ./dist on your host.
+
+  -v "<DIST_DIR>/_exl3_C.abi3.so:/opt/venv/lib/python3.12/site-packages/vllm_cmp170hx/_exl3_C.abi3.so:ro" \
+  -v "<DIST_DIR>/_exl3_C.abi3.so:/opt/vllm-cmp170hx/vllm_cmp170hx/_exl3_C.abi3.so:ro" \
+  -v "<DIST_DIR>/exl3_i8_lab.so:/opt/exl3-once/exl3_i8_lab.so:ro" \
+  -v "<DIST_DIR>/sparse_mla.so:/opt/dsv41-mla/sparse_mla.so:ro" \
+  -v "<DIST_DIR>/dense_w8.py:/opt/venv/lib/python3.12/site-packages/vllm_cmp170hx/kernels/exl3/dense_w8.py:ro" \
+  -v "<DIST_DIR>/quant.py:/opt/venv/lib/python3.12/site-packages/vllm_cmp170hx/kernels/exl3/quant.py:ro" \
+  -v "<DIST_DIR>/sm80_index_scores.py:/opt/venv/lib/python3.12/site-packages/vllm_cmp170hx/models/deepseek_v41/ops/sm80_index_scores.py:ro" \
+  -v "<DIST_DIR>/sm80_attn_core.py:/opt/venv/lib/python3.12/site-packages/vllm_cmp170hx/models/deepseek_v41/ops/sm80_attn_core.py:ro" \
+  -v "<DIST_DIR>/sm80_attn_pipeline.py:/opt/venv/lib/python3.12/site-packages/vllm_cmp170hx/models/deepseek_v41/ops/sm80_attn_pipeline.py:ro" \

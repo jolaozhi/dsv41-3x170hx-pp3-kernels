@@ -1,0 +1,403 @@
+--- a/vllm_cmp170hx/models/deepseek_v41/ops/sm80_attn_core.py
++++ b/vllm_cmp170hx/models/deepseek_v41/ops/sm80_attn_core.py
+@@ -709,6 +709,13 @@
+     return torch.where(keep | (scores == float("-inf")), scores, -FLT_MAX)
+ 
+ 
++def _cand_direct_enabled() -> bool:
++    raw = os.getenv("VLLM_DEEPSEEK_V41_CAND_DIRECT")
++    if raw is None or raw.strip() == "":
++        return True
++    return raw.strip().lower() not in ("0", "false", "no", "off")
++
++
+ def run_indexer(
+     cfg: Sm80AttnConfig,
+     caches: Sm80AttnCaches,
+@@ -723,9 +730,18 @@
+ 
+     The score width is the host bound ``max_seq_len // ratio`` on any row's
+     visible count; columns past a row's own count score ``-inf`` and are
+-    never selected, so the width changes no selection."""
++    never selected, so the width changes no selection.
++
++    On upper sparse indexers (``cfg.uses_candidates``), when
++    ``VLLM_DEEPSEEK_V41_CAND_DIRECT`` is enabled (default ``1``) and
++    ``cand_width < width``, scores only the candidate positions and runs a
++    single-CTA in-register radix top-K + global remap via
++    ``sm80_attn_pipeline.run_candidate_indexer_eager``.
++    """
+     T = batch.num_tokens
+     assert caches.idxk is not None and batch.idxk_block_table is not None
++    if batch.max_seq_len <= 0:
++        raise ValueError("Sm80AttnBatch.max_seq_len must bound the sequences")
+     n_vis = torch.where(
+         valid,
+         torch.div(batch.positions + 1, cfg.compress_ratio, rounding_mode="floor"),
+@@ -733,13 +749,25 @@
+     )
+     req = batch.token_to_req.to(torch.int64)
+     topk = caches.topk
++    width = max(batch.max_seq_len // cfg.compress_ratio, 1)
++    if (
++        _cand_direct_enabled()
++        and q.is_cuda
++        and cfg.uses_candidates
++        and not cfg.is_candidate_source
++        and caches.candidates is not None
++    ):
++        from vllm_cmp170hx.models.deepseek_v41.ops import sm80_attn_pipeline
++
++        if sm80_attn_pipeline._cand_direct_supported(cfg, caches, q, w, width):
++            sm80_attn_pipeline.run_candidate_indexer_eager(
++                cfg, caches, batch, q, w, n_vis, req, chunk_bytes
++            )
++            return
+     topk[:T].fill_(-1)
+     if cfg.is_candidate_source:
+         assert caches.candidates is not None
+         caches.candidates[:T].fill_(-1)
+-    if batch.max_seq_len <= 0:
+-        raise ValueError("Sm80AttnBatch.max_seq_len must bound the sequences")
+-    width = max(batch.max_seq_len // cfg.compress_ratio, 1)
+     rows_per_chunk = max(chunk_bytes // (width * 4), 1)
+     for start in range(0, T, rows_per_chunk):
+         rows = slice(start, min(start + rows_per_chunk, T))
+--- a/vllm_cmp170hx/models/deepseek_v41/ops/sm80_attn_pipeline.py
++++ b/vllm_cmp170hx/models/deepseek_v41/ops/sm80_attn_pipeline.py
+@@ -8,9 +8,12 @@
+ Scratch belongs to the runner workspace lane AND CUDA stream, never a layer
+ or a module global. Shared top-k/candidate buffers are not scratch.
+ """
++import os
++
+ import torch
+ from triton.language.extra import libdevice
+ 
++from vllm_cmp170hx.models.deepseek_v41.ops import sm80_kv_pack as kvpack
+ from vllm_cmp170hx.models.deepseek_v41.ops.sm80_act_quant import qdq_fp4_tile
+ from vllm_cmp170hx.models.deepseek_v41.ops.sm80_index_scores import score_tile
+ from vllm_cmp170hx.models.deepseek_v41.ops.sm80_index_topk import (
+@@ -21,6 +24,44 @@
+ # The most padded rows a call may have: the bound the selection and the
+ # per-stream scratch are built and validated for.
+ MAX_ROWS = 48
++# Bounds for single-CTA in-register candidate top-K selection.
++MAX_CAND_WIDTH = 32768
++MAX_CAND_TOPK = 2048
++
++
++def _cand_direct_enabled() -> bool:
++    raw = os.getenv("VLLM_DEEPSEEK_V41_CAND_DIRECT")
++    if raw is None or raw.strip() == "":
++        return True
++    return raw.strip().lower() not in ("0", "false", "no", "off")
++
++
++def _cand_direct_supported(
++    cfg, caches, q: torch.Tensor, w: torch.Tensor, width: int
++) -> bool:
++    cand_width = cfg.candidate_topk_blocks * cfg.candidate_block_size
++    return bool(
++        _cand_direct_enabled()
++        and q.is_cuda
++        and cfg.uses_candidates
++        and not cfg.is_candidate_source
++        and caches.candidates is not None
++        and caches.idxk is not None
++        and caches.topk is not None
++        and 0 < cand_width < width
++        and cand_width <= MAX_CAND_WIDTH
++        and 0 < cfg.index_topk <= MAX_CAND_TOPK
++        and cfg.candidate_block_size > 0
++        and cfg.candidate_topk_blocks > 0
++        and q.dtype == torch.bfloat16
++        and q.stride(2) == 1
++        and w.stride(1) == 1
++        and caches.idxk.stride(2) == 1
++        and caches.candidates.dtype == torch.int32
++        and caches.candidates.stride(1) == 1
++        and caches.topk.dtype == torch.int32
++        and caches.topk.stride(1) == 1
++    )
+ 
+ 
+ @triton.jit
+@@ -163,6 +204,137 @@
+     tl.store(bnvis + t, (n + CB - 1) // CB, t < T)
+ 
+ 
++@triton.jit(do_not_specialize=["cs"])
++def _cand_nvis_kernel(nvis, candidates, cand_nvis, cand_end, cs,
++                      CB: tl.constexpr, CK: tl.constexpr, BCK: tl.constexpr):
++    """Count unique visible candidate positions and the end slot index.
++
++    ``candidates`` is sorted ascending (matching ``select_candidate_blocks`` and
++    ``sm80_exact_glue.mask_to_candidates``); consecutive duplicate block ids,
++    ``-1`` gaps anywhere, and partial/unaligned ``n_vis`` are handled cleanly.
++    """
++    t = tl.program_id(0).to(tl.int64)
++    vis = tl.load(nvis + t).to(tl.int32)
++    s = tl.arange(0, BCK)
++    in_ck = s < CK
++    blk = tl.load(candidates + t * cs + s, in_ck, -1)
++    prev = tl.load(candidates + t * cs + tl.maximum(s - 1, 0),
++                   in_ck & (s > 0), -1)
++    is_dup = (s > 0) & (blk == prev)
++    valid_blk = in_ck & (blk >= 0) & ~is_dup
++    rem = tl.minimum(tl.maximum(vis - blk * CB, 0), CB)
++    rem = tl.where(valid_blk, rem, 0)
++    cnt = tl.sum(rem, 0)
++    end = tl.max(tl.where(rem > 0, s * CB + rem, 0), 0)
++    tl.store(cand_nvis + t, cnt.to(tl.int32))
++    tl.store(cand_end + t, end.to(tl.int32))
++
++
++@triton.jit(do_not_specialize=["bts", "ss", "cs"])
++def _index_candidate_scores_tile_kernel(
++    q, w, nvis, cand_end, req, cache, bt, candidates, scores,
++    qs, qh, ws, kb, ke, bts, ss, cs,
++    CW: tl.constexpr,
++    E: tl.constexpr, H: tl.constexpr, D: tl.constexpr,
++    HPR: tl.constexpr, CB: tl.constexpr, CK: tl.constexpr,
++    PACKED: tl.constexpr,
++):
++    """Direct sparse candidate scoring using Track C's bit-exact ``score_tile``."""
++    t = tl.program_id(0).to(tl.int64)
++    tile = tl.program_id(1)
++    cend = tl.load(cand_end + t).to(tl.int32)
++    if tile * 64 >= cend:
++        # _select_remap_cand_reg_kernel masks out col >= cend before loading.
++        return
++    lcols = tile * 64 + tl.arange(0, 64)
++    visible = tl.load(nvis + t).to(tl.int32)
++    cslot = lcols // CB
++    in_ck = cslot < CK
++    blk = tl.load(candidates + t * cs + cslot, in_ck, -1)
++    prev = tl.load(candidates + t * cs + tl.maximum(cslot - 1, 0),
++                   in_ck & (cslot > 0), -1)
++    is_dup = (cslot > 0) & (blk == prev)
++    blk_ok = in_ck & (blk >= 0) & ~is_dup
++    gcols = tl.where(blk_ok, blk * CB + (lcols % CB), visible)
++    total = score_tile(q, w, req, cache, bt, t, gcols, visible,
++                       qs, qh, ws, kb, ke, bts, E, H, D, HPR, 64, PACKED)
++    tl.store(scores + t * ss + lcols, total, lcols < CW)
++
++
++@triton.jit(do_not_specialize=["ss", "cs", "os"])
++def _select_remap_cand_reg_kernel(
++    scores, nvis, cand_nvis, cand_end, candidates, out,
++    ss, cs, os,
++    CB: tl.constexpr, CK: tl.constexpr, K: tl.constexpr,
++    B: tl.constexpr, BK: tl.constexpr,
++):
++    """Single-CTA in-register exact 4-byte radix top-K + global block remap."""
++    row = tl.program_id(0).to(tl.int64)
++    cvis = tl.load(cand_nvis + row).to(tl.int32)
++    cend = tl.load(cand_end + row).to(tl.int32)
++    remaining = tl.minimum(cvis, K)
++    row_out = out + row * os
++    row_cand = candidates + row * cs
++    if (cvis <= remaining) & (cvis == cend):
++        # Clean packed prefix with no duplicates or gaps: skip reading scores.
++        j = tl.arange(0, BK)
++        valid = (j < K) & (j < cvis) & ((j // CB) < CK)
++        blk = tl.load(row_cand + (j // CB), valid, 0)
++        gc = tl.where(j < cvis, blk * CB + (j % CB), -1)
++        tl.store(row_out + j, gc.to(tl.int32), j < K)
++        return
++
++    vis = tl.load(nvis + row).to(tl.int32)
++    col = tl.arange(0, B)
++    cslot = col // CB
++    in_range = (col < cend) & (cslot < CK)
++    blk = tl.load(row_cand + cslot, in_range, -1)
++    prev = tl.load(row_cand + tl.maximum(cslot - 1, 0),
++                   in_range & (cslot > 0), -1)
++    is_dup = (cslot > 0) & (blk == prev)
++    gcol = blk * CB + (col % CB)
++    valid0 = in_range & (blk >= 0) & ~is_dup & (gcol < vis)
++
++    if cvis <= remaining:
++        # Fewer unique visible candidates than K, with gaps/duplicates/partials.
++        index = tl.cumsum(valid0.to(tl.int32), 0) - 1
++        tl.store(row_out + index, gcol.to(tl.int32), valid0 & (index < K))
++        got = tl.sum(valid0.to(tl.int32), 0)
++        j = tl.arange(0, BK)
++        tl.store(row_out + j, -1, (j >= got) & (j < K))
++        return
++
++    key = float_key(tl.load(scores + row * ss + col, valid0, float('-inf')))
++    byte_idx = tl.arange(0, 256)
++    prefix = tl.full((), 0, tl.uint32)
++
++    for SHIFT in tl.static_range(24, -1, -8):
++        if SHIFT < 24:
++            v = valid0 & ((key >> (SHIFT + 8)) == (prefix >> (SHIFT + 8)))
++        else:
++            v = valid0
++        b = ((key >> SHIFT) & 255).to(tl.int32)
++        counts = tl.histogram(tl.where(v, b, 256), 256)
++        higher = tl.sum(counts, 0) - tl.cumsum(counts, 0)
++        wins = (higher < remaining) & (higher + counts >= remaining)
++        prefix = prefix | (tl.max(tl.where(wins, byte_idx, 0), 0).to(tl.uint32) << SHIFT)
++        remaining = remaining - tl.sum(tl.where(wins, higher, 0), 0)
++
++    above = valid0 & (key > prefix)
++    equal = valid0 & (key == prefix)
++    keep = above | (equal & (tl.cumsum(equal.to(tl.int32), 0) <= remaining))
++    index = tl.cumsum(keep.to(tl.int32), 0) - 1
++    store_m = keep & (index < K) & (cslot < CK)
++    blk_s = tl.load(row_cand + cslot, store_m, 0)
++    gc = blk_s * CB + (col % CB)
++    tl.store(row_out + index, gc.to(tl.int32), store_m)
++    got = tl.sum(above.to(tl.int32), 0) + tl.minimum(
++        tl.sum(equal.to(tl.int32), 0), remaining
++    )
++    j = tl.arange(0, BK)
++    tl.store(row_out + j, -1, (j >= got) & (j < K))
++
++
+ @triton.jit(do_not_specialize=["width", "bts"])
+ def _index_score_stats_kernel(q, w, nvis, req, cache, bt, candidates, scores,
+                               maxima, hist, width, qs, qh, ws, kb, ke, bts,
+@@ -171,7 +343,8 @@
+                               E: tl.constexpr, H: tl.constexpr, D: tl.constexpr,
+                               HPR: tl.constexpr, CB: tl.constexpr,
+                               CK: tl.constexpr, MASK: tl.constexpr,
+-                              SOURCE: tl.constexpr, SEARCH_STEPS: tl.constexpr, B: tl.constexpr):
++                              SOURCE: tl.constexpr, SEARCH_STEPS: tl.constexpr,
++                              B: tl.constexpr, PACKED: tl.constexpr = False):
+     t = tl.program_id(0).to(tl.int64)
+     seg = tl.program_id(1)
+     visible = tl.load(nvis + t)
+@@ -194,7 +367,7 @@
+             total = tl.full((64,), float('-inf'), tl.float32)
+             if seg * B + tile * 64 < visible:
+                 total = score_tile(q, w, req, cache, bt, t, cols, visible,
+-                    qs, qh, ws, kb, ke, bts, E, H, D, HPR, 64, False)
++                    qs, qh, ws, kb, ke, bts, E, H, D, HPR, 64, PACKED)
+             if MASK:
+                 # Candidate IDs are sorted and -1 padded. Binary search the
+                 # sorted valid prefix using -1 as +infinity, without a mask spool.
+@@ -233,6 +406,8 @@
+         self.closes = torch.empty(rows, dtype=torch.bool, device=device)
+         self.nvis = torch.empty(rows, dtype=torch.int32, device=device)
+         self.bnvis = torch.empty_like(self.nvis)
++        self.cand_nvis = torch.empty_like(self.nvis)
++        self.cand_end = torch.empty_like(self.nvis)
+         self.scores = torch.empty((rows, width), dtype=torch.float32, device=device)
+         self.maxima = torch.empty((rows, triton.cdiv(width, 8)), dtype=torch.float32, device=device)
+         self.selection = SelectionWorkspace(rows, width, device)
+@@ -248,7 +423,7 @@
+ 
+     @staticmethod
+     def bytes(rows, width, qdim):
+-        return (rows * ((qdim + 512 + 16 * 512 + 32 * 128 + 32) * 2 + 9
++        return (rows * ((qdim + 512 + 16 * 512 + 32 * 128 + 32) * 2 + 17
+                         + (width + triton.cdiv(width, 8) + 16 * 640) * 4)
+                 + _split_rows(rows) * 16 * (512 + 2) * 4
+                 + SelectionWorkspace.bytes(rows, width))
+@@ -353,6 +528,34 @@
+         raise ValueError('index call exceeds reserved pipeline workspace')
+     _visibility_kernel[(triton.cdiv(t, 128),)](batch.positions, batch.swa_slots,
+         ws.nvis, ws.bnvis, cfg.compress_ratio, cfg.candidate_block_size, t, 128)
++    packed = kvpack.is_packed(caches.idxk)
++    if packed:
++        kvpack.check_cache(caches.idxk, kvpack.MXFP4, cfg.index_head_dim)
++    cand_width = cfg.candidate_topk_blocks * cfg.candidate_block_size
++    if _cand_direct_supported(cfg, caches, q, w, width):
++        _cand_nvis_kernel[(t,)](
++            ws.nvis, caches.candidates, ws.cand_nvis, ws.cand_end,
++            caches.candidates.stride(0), cfg.candidate_block_size,
++            cfg.candidate_topk_blocks,
++            triton.next_power_of_2(cfg.candidate_topk_blocks))
++        n_tiles = triton.cdiv(cand_width, 64)
++        cand_scores = ws.scores.view(-1)[:t * cand_width].view(t, cand_width)
++        _index_candidate_scores_tile_kernel[(t, n_tiles)](
++            q, w, ws.nvis, ws.cand_end, batch.token_to_req,
++            caches.idxk, batch.idxk_block_table, caches.candidates, cand_scores,
++            q.stride(0), q.stride(1), w.stride(0),
++            caches.idxk.stride(0), caches.idxk.stride(1), batch.idxk_block_table.stride(0),
++            cand_scores.stride(0), caches.candidates.stride(0), cand_width,
++            caches.idxk.shape[1], cfg.index_n_heads, cfg.index_head_dim,
++            cfg.index_heads_per_rank, cfg.candidate_block_size, cfg.candidate_topk_blocks,
++            packed, num_warps=4, num_stages=1, enable_fp_fusion=False)
++        _select_remap_cand_reg_kernel[(t,)](
++            cand_scores, ws.nvis, ws.cand_nvis, ws.cand_end, caches.candidates, caches.topk,
++            cand_scores.stride(0), caches.candidates.stride(0), caches.topk.stride(0),
++            cfg.candidate_block_size, cfg.candidate_topk_blocks, cfg.index_topk,
++            triton.next_power_of_2(cand_width), triton.next_power_of_2(cfg.index_topk),
++            num_warps=16)
++        return
+     ns = triton.cdiv(width, SEGMENT)
+     scores = ws.scores[:t, :width]
+     candidates = caches.candidates if caches.candidates is not None else caches.topk
+@@ -365,7 +568,7 @@
+         cfg.index_heads_per_rank, cfg.candidate_block_size,
+         cfg.candidate_topk_blocks, cfg.uses_candidates and not cfg.is_candidate_source,
+         cfg.is_candidate_source, cfg.candidate_topk_blocks.bit_length(),
+-        SEGMENT, num_warps=4, enable_fp_fusion=False)
++        SEGMENT, packed, num_warps=4, num_stages=1, enable_fp_fusion=False)
+     # Token selection must consume the producer histogram before the candidate
+     # selector reuses it. Both use the source's unmasked scores at a source.
+     select(scores, ws.nvis[:t], caches.topk[:t], ws.selection, first_histogram=True)
+@@ -374,6 +577,58 @@
+             ws.bnvis[:t], caches.candidates[:t], ws.selection)
+ 
+ 
++def run_candidate_indexer_eager(cfg, caches, batch, q, w, n_vis, req, chunk_bytes):
++    """Direct sparse candidate scoring + in-register top-K remap (zero host sync,
++    zero persistent extra VRAM). Compatible with packed MXFP4 index keys and
++    CUDA-graph capture (temporary chunk buffer allocated per call / graph pool)."""
++    T = batch.num_tokens
++    if T == 0:
++        return
++    packed = kvpack.is_packed(caches.idxk)
++    if packed:
++        kvpack.check_cache(caches.idxk, kvpack.MXFP4, cfg.index_head_dim)
++    cand_width = cfg.candidate_topk_blocks * cfg.candidate_block_size
++    rows_per_chunk = max(chunk_bytes // (cand_width * 4), 1)
++    nvis_i32 = n_vis.to(torch.int32).contiguous()
++    req_i32 = req.to(torch.int32).contiguous()
++    cand_nvis_all = torch.empty_like(nvis_i32)
++    cand_end_all = torch.empty_like(nvis_i32)
++    _cand_nvis_kernel[(T,)](
++        nvis_i32, caches.candidates, cand_nvis_all, cand_end_all,
++        caches.candidates.stride(0), cfg.candidate_block_size,
++        cfg.candidate_topk_blocks,
++        triton.next_power_of_2(cfg.candidate_topk_blocks))
++    n_tiles = triton.cdiv(cand_width, 64)
++    bcw = triton.next_power_of_2(cand_width)
++    bk = triton.next_power_of_2(cfg.index_topk)
++    for start in range(0, T, rows_per_chunk):
++        end = min(start + rows_per_chunk, T)
++        m = end - start
++        rows = slice(start, end)
++        qc = q[rows]
++        wc = w[rows]
++        rc = req_i32[rows]
++        nvc = nvis_i32[rows]
++        cnvc = cand_nvis_all[rows]
++        cendc = cand_end_all[rows]
++        ccand = caches.candidates[rows]
++        ctopk = caches.topk[rows]
++        cand_scores = torch.empty((m, cand_width), dtype=torch.float32, device=q.device)
++        _index_candidate_scores_tile_kernel[(m, n_tiles)](
++            qc, wc, nvc, cendc, rc, caches.idxk, batch.idxk_block_table, ccand, cand_scores,
++            qc.stride(0), qc.stride(1), wc.stride(0),
++            caches.idxk.stride(0), caches.idxk.stride(1), batch.idxk_block_table.stride(0),
++            cand_scores.stride(0), ccand.stride(0), cand_width,
++            caches.idxk.shape[1], cfg.index_n_heads, cfg.index_head_dim,
++            cfg.index_heads_per_rank, cfg.candidate_block_size, cfg.candidate_topk_blocks,
++            packed, num_warps=4, num_stages=1, enable_fp_fusion=False)
++        _select_remap_cand_reg_kernel[(m,)](
++            cand_scores, nvc, cnvc, cendc, ccand, ctopk,
++            cand_scores.stride(0), ccand.stride(0), ctopk.stride(0),
++            cfg.candidate_block_size, cfg.candidate_topk_blocks, cfg.index_topk,
++            bcw, bk, num_warps=16)
++
++
+ def prepare(cfg, weights, caches, batch, qr_kv, kv_score, index_weights, ws):
+     from vllm_cmp170hx.models.deepseek_v41.ops import sm80_attn_fused as fused
+ 

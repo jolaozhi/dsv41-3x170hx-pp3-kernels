@@ -1,0 +1,38 @@
+NOTICE
+======
+
+This repository contains source patches, build scripts, and verification tests
+licensed under the Apache License, Version 2.0. It does not redistribute upstream
+container images, model weights, or precompiled binaries.
+
+Upstream & Community Credits
+----------------------------
+1. AlexBrandes/cmp170hx-deepseek-v41-flash & AlexBrandes/vllm (vllm-cmp170hx)
+   - Base engine image:
+     ghcr.io/alexbrandes/cmp170hx-dsv41-flash-a4nx@sha256:9baebc44b7711c988187b3b6fc85a58a163cfc2b4e547983629dab7342c38a3e
+   - Patches 01-05 are generated directly against pristine files inside that image.
+
+2. CaseyMountains/dsv41-flash-fitq-pp4-recipe
+   - Patch 04 (`04-upper-cand-direct-topk.patch`) adapts the direct sparse
+     candidate scoring and single-CTA in-register radix top-512 remap design
+     from CaseyMountains' PP=4 patches onto vllm-cmp170hx's packed MXFP4
+     (`VLLM_DEEPSEEK_V41_KV_PACK=1`) cache path and Patch 02's ALU scorer.
+
+3. mattbelli/ds41-flash-3x80gb
+   - Patch 01 (`01-exl3-moe-nospill.patch`) applies similar register-pressure
+     and epilogue-hoisting techniques to AlexBrandes' A4NX EXL3 SM80 kernels
+     to cut local-memory stack spills.
+
+4. Original contributions in this repository
+   - Patch 03 (`03-w8-grouped-multi-suh.patch`): Root-cause fix and CUDA/Python
+     implementation enabling fused single-launch `wo_a` grouped H128 quantization
+     and GEMMs for checkpoints whose 8 `wo_a` slices carry distinct `suh` vectors
+     (e.g., 2.34 bpw A4NX), extended from M<=16 up to M<=72 with zero spills in
+     active kernels.
+   - Patch 02 (`02-sm80-index-scores-alu.patch`): Branchless IEEE-754 MXFP4 e2m1
+     ALU decoding and `tl.split` ordered head reduction for `sm80_index_scores.py`.
+   - Patch 05 (`05-sparse-mla-hybrid.patch`): L2 prefetch & ALU-decoded split
+     kernels combined with the preserved original fused `inv64<true>` kernel
+     for zero regressions across M=1..512.
+   - Empirical ablation results (including eliminated tracks) and verification
+     harness.
